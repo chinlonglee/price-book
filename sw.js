@@ -1,5 +1,5 @@
-const VERSION='price-book-v1.0.0';
-const FILES=['./','./index.html','./style.css','./app.js','./archive.js','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
+const VERSION='price-book-v0.1-build-20261212c';
+const FILES=['./','./index.html','./style.css','./app.js','./archive.js','./pricing.js','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(VERSION).then(c=>c.addAll(FILES))));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('price-book-')&&k!==VERSION)await caches.delete(k);await self.clients.claim()})()));
 self.addEventListener('message',e=>{if(e.data==='activate-update')self.skipWaiting()});
