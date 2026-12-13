@@ -139,12 +139,119 @@ async function photoMetadata(blob){try{const b=new DataView(await blob.slice(0,1
 
 let thumbObserver;function historyThumbs(){thumbObserver?.disconnect();if(!('IntersectionObserver'in window))return;thumbObserver=new IntersectionObserver(entries=>{for(const entry of entries){if(!entry.isIntersecting)continue;const el=entry.target;thumbObserver.unobserve(el);(async()=>{const p=await read('photos',el.dataset.thumb);if(!p||!el.isConnected)return;const b=p.thumb||await makeThumb(p.blob);if(!b||!el.isConnected)return;const img=document.createElement('img');img.alt='';img.src=urlFor(b);img.width=38;img.height=32;el.prepend(img)})().catch(()=>{})}},{rootMargin:'80px'});document.querySelectorAll('[data-thumb]').forEach(el=>thumbObserver.observe(el))}
 
-// Swipe reveals a delete action; no mutation until confirmation. Native table horizontal scrolling is kept by requiring a swipe on its first cell.
-let swipeGesture=null,swipeButton=null,suppressSwipeClick=0;
-function closeSwipe(){swipeButton?.remove();swipeButton=null;document.querySelectorAll('.swipe-revealed').forEach(r=>r.classList.remove('swipe-revealed'))}
-function revealSwipe(row){closeSwipe();row.classList.add('swipe-revealed');const b=document.createElement('button');b.type='button';b.className='swipe-delete danger';b.textContent='Delete';b.dataset.act=row.dataset.swipeAct;b.dataset.id=row.dataset.swipeId;const r=row.getBoundingClientRect();b.style.top=Math.max(8,Math.min(innerHeight-56,r.top+Math.max(0,(r.height-44)/2)))+'px';b.style.right=Math.max(8,innerWidth-Math.min(innerWidth,r.right))+'px';document.body.append(b);swipeButton=b;b.focus({preventScroll:true})}
-document.addEventListener('pointerdown',e=>{if(e.target.closest('.swipe-delete'))return;closeSwipe();const row=e.target.closest('[data-swipe-act]');if(!row||e.pointerType==='mouse'||!e.isPrimary||e.target.closest('.drag-handle,input,select,textarea,.history-photo,[data-act="item-options"],[data-act="brand-options"],[data-act="list-options"]'))return;if(row.tagName==='TR'&&!e.target.closest('td:first-child'))return;swipeGesture={row,x:e.clientX,y:e.clientY,id:e.pointerId}});
-document.addEventListener('pointermove',e=>{const g=swipeGesture;if(!g||g.id!==e.pointerId)return;const dx=e.clientX-g.x,dy=e.clientY-g.y;if(Math.abs(dy)>18&&Math.abs(dy)>Math.abs(dx)){swipeGesture=null;return}if(dx < -22&&Math.abs(dx)>Math.abs(dy)*1.5){g.active=true;if(e.cancelable)e.preventDefault()}},{passive:false});
-document.addEventListener('pointerup',e=>{const g=swipeGesture;swipeGesture=null;if(g&&g.id===e.pointerId&&g.active&&e.clientX-g.x < -45){suppressSwipeClick=Date.now()+450;revealSwipe(g.row)}});document.addEventListener('pointercancel',()=>swipeGesture=null);
-document.addEventListener('click',e=>{if(Date.now()<suppressSwipeClick&&!e.target.closest('.swipe-delete')){e.preventDefault();e.stopImmediatePropagation();return}if(e.target.closest('.swipe-delete'))setTimeout(closeSwipe,0)},true);
-document.addEventListener('contextmenu',e=>{const row=e.target.closest('[data-swipe-act]');if(row&&!e.target.closest('input,textarea')){e.preventDefault();revealSwipe(row)}});window.addEventListener('scroll',closeSwipe,{passive:true});window.addEventListener('resize',closeSwipe);
+// A swipe reveals an action, never deletes. Only one row can be open.
+// Move the row with compositor-friendly transforms, without changing its layout
+// or wrapping table rows/drag-sort children. The clipped action is aligned to
+// the visible row edge and is removed on scroll, resize, or page changes.
+let swipeGesture=null,swipeView=null,suppressSwipeClick=false;
+const SWIPE_SNAP_MS=190;
+function swipeClamp(n,w){return Math.max(0,Math.min(w,n))}
+function swipeDirection(dx,dy,wasOpen){
+ if(Math.hypot(dx,dy)<7)return 'pending';
+ if(Math.abs(dy)>=Math.abs(dx)*.85)return 'vertical';
+ return dx<0||wasOpen?'horizontal':'ignore';
+}
+function swipeDestination(offset,width,velocity,start){
+ // A short deliberate flick can open/close; small drifts snap back.
+ if(velocity<-.45&&offset-start>12)return width;
+ if(velocity>.45&&start-offset>12)return 0;
+ return offset>=width*.48?width:0;
+}
+function clearSwipeView(v){
+ if(!v)return;clearTimeout(v.timer);v.button.remove();
+ v.row.classList.remove('swipe-sliding','swipe-snapping','swipe-open');
+ for(const k of ['--swipe-x','--swipe-clip-left','--swipe-clip-right'])v.row.style.removeProperty(k);
+ if(swipeView===v)swipeView=null;
+}
+function closeSwipe(){if(swipeGesture?.active)suppressSwipeClick=true;swipeGesture=null;clearSwipeView(swipeView)}
+function createSwipeView(row){
+ clearSwipeView(swipeView);
+ const r=row.getBoundingClientRect(),scroll=row.closest('.scroll'),s=scroll?.getBoundingClientRect();
+ const left=Math.max(0,r.left,s?s.left:0),right=Math.min(document.documentElement.clientWidth||innerWidth,r.right,s?s.right:innerWidth);
+ const top=Math.max(0,r.top,s?s.top:0),bottom=Math.min(innerHeight,r.bottom,s?s.bottom:innerHeight);
+ if(right-left<52||bottom-top<12)return null;
+ const font=parseFloat(getComputedStyle(document.documentElement).fontSize)||16;
+ const width=Math.min(Math.max(88,5.4*font),Math.max(44,(right-left)*.46));
+ const button=document.createElement('button');button.type='button';button.className='swipe-delete danger';button.textContent='Delete';button.dataset.act=row.dataset.swipeAct;button.dataset.id=row.dataset.swipeId;
+ button.setAttribute('aria-label','Delete this '+(row.dataset.swipeAct==='delete-record'?'price record':row.dataset.swipeAct==='delete-list'?'shopping list':row.dataset.swipeAct==='brand-delete'?'brand':'item'));
+ button.style.left=(right-width)+'px';button.style.top=top+'px';button.style.width=width+'px';button.style.height=(bottom-top)+'px';
+ const v={row,button,width,leftClip:Math.max(0,left-r.left),rightClip:Math.max(0,r.right-right),offset:0,open:false,timer:null};
+ swipeView=v;row.classList.add('swipe-sliding');document.body.append(button);paintSwipe(v,0);return v;
+}
+function paintSwipe(v,x){
+ v.offset=swipeClamp(x,v.width);
+ v.row.style.setProperty('--swipe-x',(-v.offset)+'px');
+ v.row.style.setProperty('--swipe-clip-left',(v.leftClip+v.offset)+'px');
+ v.row.style.setProperty('--swipe-clip-right',v.rightClip+'px');
+ v.button.style.setProperty('--swipe-hidden',(v.width-v.offset)+'px');
+}
+function setSwipeAction(v,open){
+ v.open=open;v.row.classList.toggle('swipe-open',open);
+ v.button.classList.toggle('swipe-action-ready',open);v.button.tabIndex=open?0:-1;
+ v.button.setAttribute('aria-hidden',String(!open));
+}
+function freezeSwipe(v){
+ clearTimeout(v.timer);v.timer=null;
+ // If touched during an animation, start from the currently drawn position.
+ let x=v.offset;try{const t=getComputedStyle(v.row).transform;if(t&&t!=='none')x=-new DOMMatrixReadOnly(t).m41}catch{}
+ v.row.classList.remove('swipe-snapping');v.button.classList.remove('swipe-snapping');
+ paintSwipe(v,x);return v.offset;
+}
+function snapSwipe(v,open){
+ if(!v||swipeView!==v)return;clearTimeout(v.timer);
+ const destination=open?v.width:0;
+ setSwipeAction(v,open);v.row.classList.add('swipe-snapping');v.button.classList.add('swipe-snapping');paintSwipe(v,destination);
+ v.timer=setTimeout(()=>{if(swipeView!==v)return;if(!open)clearSwipeView(v);else{v.row.classList.remove('swipe-snapping');v.button.classList.remove('swipe-snapping');v.timer=null}},SWIPE_SNAP_MS+40);
+}
+function dismissSwipe(){if(swipeView)snapSwipe(swipeView,false)}
+function revealSwipe(row){closeSwipe();const v=createSwipeView(row);if(v){v.button.getBoundingClientRect();snapSwipe(v,true)}}
+function swipeExcluded(target){return !!target.closest('.drag-handle,input,select,textarea,a,.history-photo,[data-act="item-options"],[data-act="brand-options"],[data-act="list-options"],button[data-act="brand-edit"],button[data-act="edit-line"],button[data-act="new-entry"],button[data-act="line-price"]')}
+document.addEventListener('pointerdown',e=>{
+ // A fresh intentional tap must not be swallowed by a previous swipe.
+ if(!e.isPrimary)return;suppressSwipeClick=false;
+ if(e.target.closest('.swipe-delete'))return;
+ const row=e.target.closest('[data-swipe-act]'),v=swipeView;
+ if(v&&v.row!==row){if(row)clearSwipeView(v);else dismissSwipe()}
+ if(!row||e.button!==0||busy||dragging||swipeExcluded(e.target)){
+   if(v?.row===row){if(dragging)clearSwipeView(v);else dismissSwipe()}return;
+ }
+ const same=swipeView?.row===row&&swipeView.open;
+ if(swipeView?.row===row&&!same)clearSwipeView(swipeView);
+ if(e.pointerType==='mouse'){if(same){dismissSwipe();suppressSwipeClick=true}return}
+ if(row.tagName==='TR'&&!same&&!e.target.closest('td:first-child'))return;
+ const start=same?freezeSwipe(swipeView):0;
+ swipeGesture={row,x:e.clientX,y:e.clientY,id:e.pointerId,start,wasOpen:!!same,active:false,sampleX:e.clientX,sampleTime:e.timeStamp,velocity:0};
+});
+document.addEventListener('pointermove',e=>{
+ const g=swipeGesture;if(!g||g.id!==e.pointerId)return;
+ const dx=e.clientX-g.x,dy=e.clientY-g.y;
+ if(!g.active){const dir=swipeDirection(dx,dy,g.wasOpen);if(dir==='pending')return;if(dir!=='horizontal'){swipeGesture=null;if(dir==='ignore')suppressSwipeClick=true;if(g.wasOpen)dismissSwipe();return}
+   const v=swipeView?.row===g.row?swipeView:createSwipeView(g.row);if(!v){swipeGesture=null;return}g.active=true;setSwipeAction(v,false);
+   try{g.row.setPointerCapture(e.pointerId)}catch{}
+ }
+ const v=swipeView;if(!v||v.row!==g.row)return;
+ if(e.cancelable)e.preventDefault();
+ const dt=e.timeStamp-g.sampleTime;if(dt>=8){g.velocity=(e.clientX-g.sampleX)/dt;g.sampleX=e.clientX;g.sampleTime=e.timeStamp}
+ paintSwipe(v,g.start-dx);
+},{passive:false});
+function finishSwipe(e,cancel=false){
+ const g=swipeGesture;if(!g||g.id!==e.pointerId)return;swipeGesture=null;
+ const v=swipeView;if(!v||v.row!==g.row)return;
+ if(g.active){suppressSwipeClick=!cancel;
+   if(cancel){snapSwipe(v,g.wasOpen);return}
+   const offset=swipeClamp(g.start-(e.clientX-g.x),v.width);
+   const velocity=e.timeStamp-g.sampleTime>85?0:g.velocity;
+   paintSwipe(v,offset);snapSwipe(v,swipeDestination(offset,v.width,velocity,g.start)>0);
+ }else if(g.wasOpen){suppressSwipeClick=!cancel;snapSwipe(v,false)}
+}
+document.addEventListener('pointerup',e=>finishSwipe(e));
+document.addEventListener('pointercancel',e=>finishSwipe(e,true));
+document.addEventListener('lostpointercapture',e=>{if(swipeGesture?.active&&e.target===swipeGesture.row)finishSwipe(e,true)});
+document.addEventListener('click',e=>{
+ if(e.target.closest('.swipe-delete')){if(!swipeView?.open){e.preventDefault();e.stopImmediatePropagation();return}dismissSwipe();return}
+ if(suppressSwipeClick&&e.detail!==0){suppressSwipeClick=false;e.preventDefault();e.stopImmediatePropagation()}
+},true);
+document.addEventListener('contextmenu',e=>{const row=e.target.closest('[data-swipe-act]');if(row&&!swipeExcluded(e.target)){e.preventDefault();if(!e.pointerType||e.pointerType==='mouse')revealSwipe(row)}});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&swipeView){e.preventDefault();const row=swipeView.row;if(document.activeElement===swipeView.button)(row.matches('button,[tabindex]')?row:row.querySelector('button'))?.focus({preventScroll:true});dismissSwipe()}});
+// Scroll events on nested tables do not bubble, so listen in capture phase.
+document.addEventListener('scroll',closeSwipe,{capture:true,passive:true});window.addEventListener('scroll',closeSwipe,{passive:true});window.addEventListener('resize',closeSwipe);

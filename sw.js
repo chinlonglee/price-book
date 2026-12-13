@@ -1,4 +1,4 @@
-const VERSION='price-book-v0.1-build-20261213b';
+const VERSION='price-book-v0.1-build-20261213c-swipe';
 const FILES=['./','./index.html','./style.css','./app.js','./archive.js','./pricing.js','./manifest.webmanifest','./icon-192.png','./icon-512.png'];
 self.addEventListener('install',e=>e.waitUntil(caches.open(VERSION).then(c=>c.addAll(FILES.map(f=>new Request(new URL(f,self.registration.scope),{cache:'reload'}))))));
 self.addEventListener('activate',e=>e.waitUntil((async()=>{for(const k of await caches.keys())if(k.startsWith('price-book-')&&k!==VERSION)await caches.delete(k);await self.clients.claim()})()));
